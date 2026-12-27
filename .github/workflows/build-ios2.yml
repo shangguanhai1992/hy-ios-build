@@ -1,0 +1,412 @@
+name: Build HY iOS IPA
+
+# 云 macOS 打包火妖忍传 iOS 包。
+#
+# 为什么必须上云：Cocos Creator 的 iOS 构建要用 CMake 编译整个引擎（native 源码 1.9G）
+# 并生成 Xcode 工程，Windows 版编辑器不提供 iOS 构建平台，本机根本出不来。
+#
+# 产物是【未签名 IPA】：xcodebuild 用 CODE_SIGNING_ALLOWED=NO 编译，
+# 装到 iPhone 上需要自签工具（Sideloadly / AltStore / 爱思助手）用 Apple ID 重签。
+
+on:
+  workflow_dispatch:
+    inputs:
+      src_tag:
+        description: '工程快照 release tag（默认 src-pkg）'
+        required: false
+        default: 'src-pkg-r74'
+      app_version:
+        description: 'CFBundleShortVersionString'
+        required: false
+        default: '1.0.0'
+  push:
+    branches: [main]
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    timeout-minutes: 150
+    permissions:
+      contents: write
+    env:
+      SRC_TAG: ${{ github.event.inputs.src_tag || 'src-pkg-r74' }}
+      APP_VERSION: ${{ github.event.inputs.app_version || '1.0.0' }}
+
+    steps:
+      - name: 检出 workflow
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 拉取工程快照（release 分卷，GitHub 内部高速通道）
+        run: |
+          set -e
+          rm -rf /tmp/hyparts && mkdir -p /tmp/hyparts
+          gh release download "$SRC_TAG" -R shangguanhai1992/hy-ipa -p "hy_src.tgz.part*" -D /tmp/hyparts --clobber
+          ls -lh /tmp/hyparts
+          N=$(ls /tmp/hyparts | wc -l | tr -d ' ')
+          echo "共 $N 卷"
+          [ "$N" -ge 1 ] || { echo "::error::一卷都没下到"; exit 1; }
+          : > /tmp/hy_src.tgz
+          for f in /tmp/hyparts/hy_src.tgz.part*; do
+            cat "$f" >> /tmp/hy_src.tgz
+            echo "  拼入 $(basename "$f") $(stat -f%z "$f") 字节"
+          done
+          ls -lh /tmp/hy_src.tgz
+          echo "md5: $(md5 -q /tmp/hy_src.tgz)"
+          tar -xzf /tmp/hy_src.tgz -C "$GITHUB_WORKSPACE"
+          ls -la "$GITHUB_WORKSPACE"
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+
+      - name: 环境信息
+        run: |
+          echo "Xcode:"; xcodebuild -version
+          echo "cmake:"; cmake --version || true
+          echo "磁盘:"; df -h /
+          sw_vers
+
+      - name: 下载 Cocos Creator 3.8.8 (macOS)
+        run: |
+          set -e
+          # 私有仓库的 release 附件必须带认证下载；官方 CDN 对境外链路不稳
+          # （下到 7% 就 HTTP/2 INTERNAL_ERROR），所以镜像到 release。
+          rm -rf /tmp/ccdl && mkdir -p /tmp/ccdl
+          for i in $(seq 1 10); do
+            echo "== 第 $i 次尝试 $(date +%H:%M:%S)"
+            if gh release download cocos-sdk -R shangguanhai1992/hy-ipa -p "CocosCreator-v3.8.8-mac.zip" -D /tmp/ccdl --clobber; then
+              echo "下载完成"; break
+            fi
+            sleep 5
+          done
+          ls -lh /tmp/ccdl
+          ZIP=/tmp/ccdl/CocosCreator-v3.8.8-mac.zip
+          [ -f "$ZIP" ] || { echo "::error::没下到 zip"; exit 1; }
+          SIZE=$(stat -f%z "$ZIP")
+          echo "大小 $SIZE 字节（期望 1181884288）"
+          [ "$SIZE" -gt 1000000000 ] || { echo "::error::文件不完整 ($SIZE)"; exit 1; }
+          mkdir -p /tmp/cc
+          # ★ 编辑器不能放在 /tmp 下：Cocos 会判定为 macOS sandbox 环境拒绝启动
+          #   （"The editor is currently in a macOS sandbox environment and cannot start"）
+          DEST="$HOME/cc388"
+          rm -rf "$DEST" && mkdir -p "$DEST"
+          unzip -q "$ZIP" -d "$DEST"
+          echo "--- 解压结果 ---"
+          ls -la "$DEST"
+          APP=$(find "$DEST" -maxdepth 2 -name "*.app" -type d | head -1)
+          echo "APP=$APP"
+          [ -n "$APP" ] || { echo "::error::没找到 .app"; exit 1; }
+          echo "CC_APP=$APP" >> $GITHUB_ENV
+          du -sh "$DEST"
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+
+      - name: 校验工程完整性
+        run: |
+          set -e
+          for p in assets settings native package.json tsconfig.json; do
+            [ -e "$p" ] || { echo "::error::缺少 $p"; exit 1; }
+          done
+          echo "assets 文件数: $(find assets -type f | wc -l)"
+          du -sh assets
+
+      - name: 写入 iOS 构建配置
+        run: |
+          set -e
+          # ★ iOS 平台字段是驼峰：packageName / executableName / osTarget
+          #   （写 package_name 会被判空报 "options.packages.ios.packageName" failed）
+          cat > hy_build_ios.json <<'JSON'
+          {
+            "name": "hy-ios",
+            "platform": "ios",
+            "buildPath": "project://build",
+            "outputName": "ios",
+            "debug": true,
+            "md5Cache": false,
+            "sourceMaps": false,
+            "startScene": "69e512ef-e764-4459-be62-a46e7f9f38fe",
+            "scenes": [
+              { "url": "db://assets/scene/Main.scene", "uuid": "69e512ef-e764-4459-be62-a46e7f9f38fe" }
+            ],
+            "mainBundleCompressionType": "none",
+            "packages": {
+              "ios": {
+                "packageName": "com.hy.renzhuan",
+                "targetVersion": "12.0",
+                "executableName": "hy",
+                "skipUpdateXcodeProject": false,
+                "orientation": {
+                  "portrait": true,
+                  "upsideDown": false,
+                  "landscapeLeft": false,
+                  "landscapeRight": false
+                }
+              },
+              "native": { "encrypted": false, "compressZip": false, "JobSystem": "none" }
+            }
+          }
+          JSON
+          python3 -m json.tool hy_build_ios.json > /dev/null && echo "配置 JSON 合法"
+
+      - name: 关闭工程不用的中间件（spine / dragonbones）
+        run: |
+          set -e
+          # ★ 根因：native/engine/common/CMakeLists.txt:22 是 option(USE_SPINE ... ON)，
+          #   而工程 engine.json 里 spine-3.8/spine-4.2/dragon-bones 全是 off，
+          #   编辑器只把 USE_SPINE_3_8 置 OFF，**没置 USE_SPINE**。
+          #   引擎 CMakeLists:31 的 cc_set_if_undefined(USE_SPINE OFF) 因为"变量已定义"
+          #   而不生效 → USE_SPINE 仍为 ON → spine-creator-support 被编译，
+          #   但 3.8 头文件搜索路径只在 if(USE_SPINE_3_8) 里加过 → 'spine/spine.h' 找不到。
+          # localCfg.cmake 被 common/CMakeLists.txt:38 include（在 cfg.cmake 之后、
+          # 引擎 CMakeLists 之前），是官方留的本地覆盖钩子。
+          cat >> native/engine/common/localCfg.cmake <<'EOF'
+          # 纯 2D 工程：关掉默认 ON 的 spine / dragonbones（含 FORCE 覆盖 option 缓存）
+          set(USE_SPINE      OFF CACHE BOOL "" FORCE)
+          set(USE_SPINE_3_8  OFF CACHE BOOL "" FORCE)
+          set(USE_SPINE_4_2  OFF CACHE BOOL "" FORCE)
+          set(USE_DRAGONBONES OFF CACHE BOOL "" FORCE)
+          EOF
+          echo "--- localCfg.cmake ---"
+          cat native/engine/common/localCfg.cmake
+
+      - name: Cocos 构建 iOS 工程
+        run: |
+          set -e
+          rm -rf build/ios
+          mkdir -p build
+          LOG=/tmp/cc_build.log
+          echo "== 起构建 $(date +%H:%M:%S)"
+          # ★ 不要加 --disable-gpu：Cocos 编辑器要建 GL 上下文，禁了就会
+          #   "ContextResult::kFatalFailure: Failed to create context" 直接退出。
+          #   无头 runner 上改用 ANGLE 软件渲染（SwiftShader）。
+          "$CC_APP/Contents/MacOS/CocosCreator" \
+            --no-sandbox --disable-gpu-sandbox \
+            --use-angle=swiftshader --enable-unsafe-swiftshader \
+            --project "$PWD" \
+            --build "configPath=$PWD/hy_build_ios.json" > "$LOG" 2>&1 &
+          CCPID=$!
+          DONE=0
+          for i in $(seq 1 360); do
+            if grep -qiE "build Task \(ios\) Finished|build success|Task \(ios\) Finished" "$LOG" 2>/dev/null; then DONE=1; break; fi
+            if ! kill -0 $CCPID 2>/dev/null; then DONE=2; break; fi
+            sleep 5
+            if [ $((i % 12)) -eq 0 ]; then echo "  ...等待中 $((i*5))s  日志 $(wc -l < "$LOG" 2>/dev/null || echo 0) 行"; fi
+          done
+          echo "== DONE=$DONE $(date +%H:%M:%S)"
+          # 进程可能构建完仍驻留，多给 40 秒把 data 写完
+          sleep 40
+          echo "===== 构建日志尾部 ====="
+          tail -120 "$LOG" || true
+          echo "===== 日志开头 ====="
+          head -60 "$LOG" || true
+          echo "===== 日志里的错误行 ====="
+          grep -inE "error|failed|exception|cannot|not found" "$LOG" 2>/dev/null | grep -v gles2_command_buffer | tail -25 || true
+          echo "===== build/ios 结构 ====="
+          find build/ios -maxdepth 2 2>/dev/null | head -40
+          kill $CCPID 2>/dev/null || true
+          if [ ! -d build/ios/proj ]; then echo "::error::没有生成 build/ios/proj"; exit 1; fi
+
+      - name: 注入 iOS 原生凭据存储（PocketCredentials / Keychain）
+        run: |
+          set -e
+          APPDELEG="native/engine/ios/AppDelegate.mm"
+          if [ ! -f "$APPDELEG" ]; then
+            APPDELEG=$(find native/engine build/ios -name "AppDelegate.mm" 2>/dev/null | head -1)
+          fi
+          echo "AppDelegate.mm: [$APPDELEG]"
+          if [ -z "$APPDELEG" ] || [ ! -f "$APPDELEG" ]; then
+            echo "--- native/engine/ios 内容 ---"
+            ls -la native/engine/ios 2>/dev/null | head -30
+            echo "--- 找 mm 文件 ---"
+            find native/engine build/ios -name "*.mm" 2>/dev/null | head -20
+            echo "::error::找不到 AppDelegate.mm，无法注入 PocketCredentials"
+            exit 1
+          fi
+          if ! grep -q "PocketCredentials" "$APPDELEG"; then
+            cat >> "$APPDELEG" <<'OBJC'
+
+          #pragma mark - PocketCredentials (R78 登录密码持久化：Keychain)
+          #import <Foundation/Foundation.h>
+          #import <Security/Security.h>
+
+          @interface PocketCredentials : NSObject
+          + (NSString *)read:(NSString *)key;
+          + (NSString *)write:(NSString *)key value:(NSString *)value;
+          + (NSString *)remove:(NSString *)key;
+          @end
+
+          @implementation PocketCredentials
+          + (NSDictionary *)pcBaseQuery:(NSString *)key {
+              return @{(id)kSecClass: (id)kSecClassGenericPassword,
+                       (id)kSecAttrService: @"com.hy.renzhuan.pocket.accounts",
+                       (id)kSecAttrAccount: key ?: @""};
+          }
+          + (NSString *)read:(NSString *)key {
+              NSMutableDictionary *q = [[self pcBaseQuery:key] mutableCopy];
+              q[(id)kSecReturnData] = @YES;
+              q[(id)kSecMatchLimit] = (id)kSecMatchLimitOne;
+              CFTypeRef out = NULL;
+              OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &out);
+              if (st != errSecSuccess || !out) return @"";
+              NSData *data = (__bridge_transfer NSData *)out;
+              NSString *str = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+              return str ?: @"";
+          }
+          + (NSString *)write:(NSString *)key value:(NSString *)value {
+              if (!key || !value || value.length == 0) return @"unavailable";
+              SecItemDelete((__bridge CFDictionaryRef)[self pcBaseQuery:key]);
+              NSMutableDictionary *q = [[self pcBaseQuery:key] mutableCopy];
+              q[(id)kSecValueData] = [value dataUsingEncoding:NSUTF8StringEncoding];
+              q[(id)kSecAttrAccessible] = (id)kSecAttrAccessibleAfterFirstUnlock;
+              OSStatus st = SecItemAdd((__bridge CFDictionaryRef)q, NULL);
+              return st == errSecSuccess ? @"ok" : @"unavailable";
+          }
+          + (NSString *)remove:(NSString *)key {
+              OSStatus st = SecItemDelete((__bridge CFDictionaryRef)[self pcBaseQuery:key]);
+              return (st == errSecSuccess || st == errSecItemNotFound) ? @"ok" : @"unavailable";
+          }
+          @end
+          OBJC
+            echo "PocketCredentials 已注入：$(wc -l < "$APPDELEG") 行"
+          else
+            echo "PocketCredentials 已存在，跳过"
+          fi
+
+      - name: xcodebuild 免签名编译
+        run: |
+          set -e
+          PROJ=$(ls -d build/ios/proj/*.xcodeproj | head -1)
+          echo "工程: $PROJ"
+          # 中文显示名 / 版本号（模板默认是 ${PRODUCT_NAME} 变量和 1.0.0）
+          # 上游 Info.plist 在 proj 下更深的层级，maxdepth 2 抓不到（上次就漏了）
+          echo "--- proj 下的 Info.plist ---"
+          find build/ios/proj -name "Info.plist" -not -path "*/build/*" | head -10
+          PLIST=$(find build/ios/proj -name "Info.plist" -not -path "*/build/*" | head -1)
+          echo "Info.plist: [${PLIST}]"
+          if [ -n "$PLIST" ] && [ -f "$PLIST" ]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName 火妖忍传" "$PLIST" 2>/dev/null || \
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string 火妖忍传" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$PLIST" 2>/dev/null || true
+            echo "--- 修补后的关键键 ---"
+            /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$PLIST" || true
+            /usr/libexec/PlistBuddy -c "Print :NSAppTransportSecurity" "$PLIST" || true
+          else
+            echo "(没找到模板 plist，稍后在 .app 里改显示名)"
+          fi
+          xcodebuild -list -project "$PROJ" || true
+          TARGET=$(xcodebuild -list -project "$PROJ" 2>/dev/null | awk '/Targets:/{f=1;next} f&&NF{gsub(/[[:space:]]/,"");print;exit}')
+          [ -n "$TARGET" ] || TARGET=$(xcodebuild -list -project "$PROJ" 2>/dev/null | awk '/Targets:/{f=1;next} f&&NF{print $1;exit}')
+          echo "Target: [$TARGET]"
+          mkdir -p build/out
+          ENGINE="$CC_APP/Contents/Resources/resources/3d/engine"
+          BUILD_DIR=$(cd "$(dirname "$PROJ")" && pwd)
+          CACHE="$BUILD_DIR/CMakeCache.txt"
+          echo "===== 模块开关：cfg.cmake 原样 ====="
+          grep -nE "USE_(SPINE|DRAGONBONES|MIDDLEWARE)" "$BUILD_DIR/cfg.cmake" 2>/dev/null || echo "(cfg.cmake 无相关行)"
+          echo "===== 模块开关：CMakeCache 原值 ====="
+          grep -E "^(USE_SPINE|USE_SPINE_3_8|USE_SPINE_4_2|USE_DRAGONBONES|USE_MIDDLEWARE):BOOL=" "$CACHE" || echo "(缓存里没有 → 走引擎 CMakeLists 默认)"
+          echo "===== 强制关闭 spine/dragonbones，必要时重新 configure ====="
+          NEED_RECFG=0
+          for v in USE_SPINE USE_SPINE_3_8 USE_SPINE_4_2 USE_DRAGONBONES; do
+            if grep -q "^$v:BOOL=ON" "$CACHE" 2>/dev/null; then
+              sed -i '' -E "s/^$v:BOOL=ON/$v:BOOL=OFF/" "$CACHE"
+              NEED_RECFG=1
+            elif ! grep -q "^$v:BOOL=" "$CACHE" 2>/dev/null; then
+              echo "$v:BOOL=OFF" >> "$CACHE"
+              NEED_RECFG=1
+            fi
+          done
+          echo "NEED_RECFG=$NEED_RECFG"
+          if [ "$NEED_RECFG" = "1" ]; then
+            ( cd "$BUILD_DIR" && cmake . > /tmp/cmake_re.log 2>&1 ) || {
+              echo "::error::重新 configure 失败"; tail -40 /tmp/cmake_re.log; exit 1; }
+            echo "--- configure 尾部 ---"; tail -6 /tmp/cmake_re.log
+          fi
+          echo "===== 模块开关：CMakeCache 新值 ====="
+          grep -E "^(USE_SPINE|USE_SPINE_3_8|USE_SPINE_4_2|USE_DRAGONBONES|USE_MIDDLEWARE):BOOL=" "$CACHE" || true
+          echo "===== 跑 genbindings ====="
+          # ★ 不要传 CONFIGURATION_BUILD_DIR：静态库要落在 proj/archives/Debug/ 和
+          #   proj/boost/.../archives/Debug/，被覆盖后链接器仍按原路径找 → 链接失败。
+          xcodebuild -project "$PROJ" -target genbindings -configuration Debug \
+            -sdk iphoneos build > /tmp/gen.log 2>&1 || true
+          echo "genbindings: SUCCEEDED=$(grep -cE 'BUILD SUCCEEDED' /tmp/gen.log) FAILED=$(grep -cE 'BUILD FAILED' /tmp/gen.log) swig=$(grep -c 'Running swig' /tmp/gen.log)"
+          grep -E "error|Error" /tmp/gen.log | head -10 || true
+          GEN="build/ios/proj/generated/cocos/bindings/auto"
+          echo "--- 生成文件数: $(ls "$GEN" 2>/dev/null | wc -l) ---"
+          echo "--- 生成清单 ---"
+          ls "$GEN" 2>/dev/null | tr '\n' ' '
+          echo
+          # ★ 不能直接 xcodebuild | tail：管道退出码是 tail 的，会把编译失败伪装成成功。
+          set -o pipefail
+          XLOG=/tmp/xcb.log
+          echo "===== 编译（ALL_BUILD，免签名）====="
+          # 模块宏与头路径全部交给 CMake（spine 已关，不再手工塞 CC_USE_SPINE*）
+          xcodebuild \
+            -project "$PROJ" \
+            -target "ALL_BUILD" \
+            -configuration Debug \
+            -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            OTHER_LDFLAGS='$(inherited) -framework Security' \
+            build > "$XLOG" 2>&1 || true
+          echo "===== xcodebuild 结论 ====="
+          grep -cE "BUILD SUCCEEDED" "$XLOG" || true
+          echo "===== 编译错误 ====="
+          grep -E "error:|BUILD FAILED|The following build commands failed" "$XLOG" | head -30 || true
+          echo "===== 产物 ====="
+          ls -la build/ios/proj/archives/Debug 2>/dev/null || true
+          echo "--- .app 位置 ---"
+          find build -maxdepth 5 -name "*.app" -type d 2>/dev/null
+          if ! grep -qE "BUILD SUCCEEDED" "$XLOG"; then
+            echo "===== 日志尾部 ====="
+            tail -40 "$XLOG"
+            echo "::error::xcodebuild 失败"
+            exit 1
+          fi
+
+      - name: 打包未签名 IPA
+        run: |
+          set -e
+          APPDIR=$(find build -maxdepth 5 -name "*.app" -type d -not -path "*xctest*" | head -1)
+          [ -n "$APPDIR" ] || { echo "::error::没有 .app"; exit 1; }
+          echo "APP: $APPDIR"
+          echo "--- .app 内容 ---"
+          ls -la "$APPDIR" | head -20
+          echo "--- 关键 Info.plist 键 ---"
+          for k in CFBundleDisplayName CFBundleIdentifier CFBundleShortVersionString MinimumOSVersion; do
+            v=$(/usr/libexec/PlistBuddy -c "Print :$k" "$APPDIR/Info.plist" 2>/dev/null || echo "(缺)")
+            echo "  $k = $v"
+          done
+          echo "--- 已签名? ---"
+          codesign -dv "$APPDIR" 2>&1 | head -3 || echo "(未签名，符合预期)"
+          # 图标下显示名：直接改已构建的 .app，最稳（模板 plist 位置不确定）
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName 火妖忍传" "$APPDIR/Info.plist" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string 火妖忍传" "$APPDIR/Info.plist" || true
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$APPDIR/Info.plist" 2>/dev/null || true
+          echo "--- 改后关键键 ---"
+          for k in CFBundleDisplayName CFBundleIdentifier CFBundleShortVersionString MinimumOSVersion; do
+            v=$(/usr/libexec/PlistBuddy -c "Print :$k" "$APPDIR/Info.plist" 2>/dev/null || echo "(缺)")
+            echo "  $k = $v"
+          done
+          echo "--- data 是否进包 ---"
+          du -sh "$APPDIR" || true
+          find "$APPDIR" -maxdepth 2 -iname "*.bin" -o -maxdepth 2 -iname "assets" -type d 2>/dev/null | head -5
+          rm -rf build/Payload
+          mkdir -p build/Payload
+          cp -R "$APPDIR" build/Payload/
+          cd build
+          zip -qry hy-debug.zip Payload
+          mv -f hy-debug.zip hy-debug.ipa
+          ls -lh hy-debug.ipa
+          echo "IPA 大小 $(du -h hy-debug.ipa | cut -f1)"
+          echo "顶层: $(unzip -Z1 hy-debug.ipa | head -3 | tr '\n' ' ')"
+
+      - name: 工作流产物（备用下载）
+        uses: actions/upload-artifact@v4
+        with:
+          name: hy-ipa
+          path: build/hy-debug.ipa
+          retention-days: 7
