@@ -206,6 +206,67 @@ jobs:
           kill $CCPID 2>/dev/null || true
           if [ ! -d build/ios/proj ]; then echo "::error::没有生成 build/ios/proj"; exit 1; fi
 
+      - name: 注入 iOS 原生凭据存储（PocketCredentials / Keychain）
+        run: |
+          set -e
+          APPDELEG=$(find build/ios -name "AppDelegate.mm" -not -path "*/build/*" | head -1)
+          echo "AppDelegate.mm: [$APPDELEG]"
+          if [ -z "$APPDELEG" ]; then
+            echo "--- build/ios 下的 mm 文件 ---"
+            find build/ios -name "*.mm" | head -20
+            echo "::error::找不到 AppDelegate.mm，无法注入 PocketCredentials"
+            exit 1
+          fi
+          if ! grep -q "PocketCredentials" "$APPDELEG"; then
+            cat >> "$APPDELEG" <<'OBJC'
+
+#pragma mark - PocketCredentials (R78 登录密码持久化：Keychain)
+#import <Foundation/Foundation.h>
+#import <Security/Security.h>
+
+@interface PocketCredentials : NSObject
++ (NSString *)read:(NSString *)key;
++ (NSString *)write:(NSString *)key value:(NSString *)value;
++ (NSString *)remove:(NSString *)key;
+@end
+
+@implementation PocketCredentials
++ (NSDictionary *)pcBaseQuery:(NSString *)key {
+    return @{(id)kSecClass: (id)kSecClassGenericPassword,
+             (id)kSecAttrService: @"com.hy.renzhuan.pocket.accounts",
+             (id)kSecAttrAccount: key ?: @""};
+}
++ (NSString *)read:(NSString *)key {
+    NSMutableDictionary *q = [[self pcBaseQuery:key] mutableCopy];
+    q[(id)kSecReturnData] = @YES;
+    q[(id)kSecMatchLimit] = (id)kSecMatchLimitOne;
+    CFTypeRef out = NULL;
+    OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &out);
+    if (st != errSecSuccess || !out) return @"";
+    NSData *data = (__bridge_transfer NSData *)out;
+    NSString *str = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    return str ?: @"";
+}
++ (NSString *)write:(NSString *)key value:(NSString *)value {
+    if (!key || !value || value.length == 0) return @"unavailable";
+    SecItemDelete((__bridge CFDictionaryRef)[self pcBaseQuery:key]);
+    NSMutableDictionary *q = [[self pcBaseQuery:key] mutableCopy];
+    q[(id)kSecValueData] = [value dataUsingEncoding:NSUTF8StringEncoding];
+    q[(id)kSecAttrAccessible] = (id)kSecAttrAccessibleAfterFirstUnlock;
+    OSStatus st = SecItemAdd((__bridge CFDictionaryRef)q, NULL);
+    return st == errSecSuccess ? @"ok" : @"unavailable";
+}
++ (NSString *)remove:(NSString *)key {
+    OSStatus st = SecItemDelete((__bridge CFDictionaryRef)[self pcBaseQuery:key]);
+    return (st == errSecSuccess || st == errSecItemNotFound) ? @"ok" : @"unavailable";
+}
+@end
+OBJC
+            echo "PocketCredentials 已注入：$(wc -l < "$APPDELEG") 行"
+          else
+            echo "PocketCredentials 已存在，跳过"
+          fi
+
       - name: xcodebuild 免签名编译
         run: |
           set -e
@@ -284,6 +345,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGN_ENTITLEMENTS="" \
+            OTHER_LDFLAGS='$(inherited) -framework Security' \
             build > "$XLOG" 2>&1 || true
           echo "===== xcodebuild 结论 ====="
           grep -cE "BUILD SUCCEEDED" "$XLOG" || true
