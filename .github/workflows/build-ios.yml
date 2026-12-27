@@ -209,11 +209,16 @@ jobs:
       - name: 注入 iOS 原生凭据存储（PocketCredentials / Keychain）
         run: |
           set -e
-          APPDELEG=$(find build/ios -name "AppDelegate.mm" -not -path "*/build/*" | head -1)
+          APPDELEG="native/engine/ios/AppDelegate.mm"
+          if [ ! -f "$APPDELEG" ]; then
+            APPDELEG=$(find native/engine build/ios -name "AppDelegate.mm" 2>/dev/null | head -1)
+          fi
           echo "AppDelegate.mm: [$APPDELEG]"
-          if [ -z "$APPDELEG" ]; then
-            echo "--- build/ios 下的 mm 文件 ---"
-            find build/ios -name "*.mm" | head -20
+          if [ -z "$APPDELEG" ] || [ ! -f "$APPDELEG" ]; then
+            echo "--- native/engine/ios 内容 ---"
+            ls -la native/engine/ios 2>/dev/null | head -30
+            echo "--- 找 mm 文件 ---"
+            find native/engine build/ios -name "*.mm" 2>/dev/null | head -20
             echo "::error::找不到 AppDelegate.mm，无法注入 PocketCredentials"
             exit 1
           fi
